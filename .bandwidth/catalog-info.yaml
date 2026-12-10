@@ -1,0 +1,11 @@
+apiVersion: backstage.io/v1alpha1
+kind: Location
+metadata:
+  schemaVersion: v1.0.0
+  name: terraform-provider-starrocks-location
+  description: Links to additional entities in the terraform-provider-starrocks repository.
+  annotations:
+    github.com/project-slug: Bandwidth/terraform-provider-starrocks
+spec:
+  targets:
+    - ./component.yaml
