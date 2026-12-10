@@ -1,0 +1,22 @@
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  schemaVersion: v1.0.0
+  name: terraform-provider-starrocks
+  description: Forked from https://github.com/gr8-toolkit/terraform-provider-starrocks
+  annotations:
+    github.com/project-slug: Bandwidth/terraform-provider-starrocks
+    bandwidth.com/environment: production
+  organization: BW
+  costCenter: UNKNOWN
+  platformType:
+    - AWS
+    - OCP4
+  buildPlatform: GitHub Actions
+spec:
+  type: Library
+  owner: github/band-platform
+  lifecycle: Prototype
+  dependsOn:
+    - resource:platform/GitHub Actions
+    - resource:cost-center/UNKNOWN
