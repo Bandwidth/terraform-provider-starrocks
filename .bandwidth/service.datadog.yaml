@@ -1,0 +1,17 @@
+apiVersion: v3
+kind: service
+metadata:
+  name: terraform-provider-starrocks
+  description: Forked from https://github.com/gr8-toolkit/terraform-provider-starrocks
+  owner: band-platform
+  tags:
+    - team:band-platform
+    - service:terraform-provider-starrocks
+  links:
+    - name: GitHub repository
+      type: repo
+      provider: github
+      url: https://github.com/Bandwidth/terraform-provider-starrocks
+datadog:
+  codeLocations:
+    - repositoryURL: github.com/Bandwidth/terraform-provider-starrocks
