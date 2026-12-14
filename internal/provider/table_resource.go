@@ -12,8 +12,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -33,15 +31,8 @@ type tableResource struct {
 
 // tableResourceModel is the Terraform state model for starrocks_table.
 //
-// Design notes:
-//   - `database` + `name` together identify the table; both trigger replacement.
-//   - `columns` is an ordered list — order matters both for DDL and for StarRocks
-//     key-column semantics. It is the only mutable field: Update computes the
-//     diff and issues the minimal set of ALTER TABLE statements.
-//   - `engine`, `key_type`, `key_columns`, `partition_by`, `distributed_by`,
-//     `properties` are creation-time only and trigger replacement on change.
-//   - `comment` is Optional+Computed and can be updated without recreation via
-//     ALTER TABLE ... COMMENT.
+// Updates never replace the table. Update rejects unsupported changes before
+// issuing DDL; supported column, comment and Duplicate Key sort changes use ALTER TABLE.
 type tableResourceModel struct {
 	Database      types.String `tfsdk:"database"`
 	Name          types.String `tfsdk:"name"`
@@ -78,45 +69,38 @@ func (r *tableResource) Metadata(_ context.Context, req resource.MetadataRequest
 }
 
 func (r *tableResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
-	replaceString := []planmodifier.String{stringplanmodifier.RequiresReplace()}
-
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manages a StarRocks OLAP table. " +
-			"Column additions, removals, and type changes are handled in-place via `ALTER TABLE`. " +
-			"Changes to `database`, `name`, `engine`, `key_type`, `key_columns`, `partition_by`, " +
-			"`distributed_by`, or `properties` require replacing (destroying and recreating) the table.",
+			"Configuration updates never schedule table replacement. Unsupported changes fail during apply. " +
+			"Column and comment changes use `ALTER TABLE`; removing or renaming a column drops its data. " +
+			"Explicit Terraform destruction drops the table.",
 		Attributes: map[string]schema.Attribute{
 			"database": schema.StringAttribute{
 				Required:            true,
-				MarkdownDescription: "The database in which to create the table.",
-				PlanModifiers:       replaceString,
+				MarkdownDescription: "The database in which to create the table. Cannot be changed in place.",
 			},
 			"name": schema.StringAttribute{
 				Required:            true,
-				MarkdownDescription: "The table name.",
-				PlanModifiers:       replaceString,
+				MarkdownDescription: "The table name. Cannot be changed in place.",
 			},
 			"engine": schema.StringAttribute{
 				Optional:            true,
 				Computed:            true,
-				MarkdownDescription: "Storage engine. Defaults to `OLAP`.",
-				PlanModifiers:       replaceString,
+				MarkdownDescription: "Storage engine. Defaults to `OLAP`. Cannot be changed in place.",
 			},
 			"key_type": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
 				MarkdownDescription: "Key type: `DUPLICATE KEY`, `AGGREGATE KEY`, `UNIQUE KEY`, or `PRIMARY KEY`. " +
-					"Defaults to `DUPLICATE KEY`.",
-				PlanModifiers: replaceString,
+					"Defaults to `DUPLICATE KEY`. Cannot be changed in place.",
 			},
 			"key_columns": schema.ListAttribute{
-				Optional:            true,
-				Computed:            true,
-				ElementType:         types.StringType,
-				MarkdownDescription: "Ordered list of key column names.",
-				PlanModifiers: []planmodifier.List{
-					listRequiresReplace{},
-				},
+				Optional:    true,
+				Computed:    true,
+				ElementType: types.StringType,
+				MarkdownDescription: "Ordered list of key column names. For Duplicate Key tables, this is the sort key " +
+					"and can be changed in place on StarRocks 3.3 or later. The new sort key must list fewer than all table columns. " +
+					"Apply sort-key changes separately from column definition changes. Other key types cannot change their key columns in place.",
 			},
 			"columns": schema.ListNestedAttribute{
 				Required:            true,
@@ -152,16 +136,14 @@ func (r *tableResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 				Optional: true,
 				Computed: true,
 				MarkdownDescription: "Partition clause, e.g. `PARTITION BY date_trunc('day', dt)`. " +
-					"If omitted the table is unpartitioned. Triggers replacement on change.",
-				PlanModifiers: replaceString,
+					"If omitted the table is unpartitioned. Cannot be changed in place.",
 			},
 			"distributed_by": schema.StringAttribute{
 				Optional: true,
 				Computed: true,
 				MarkdownDescription: "Distribution clause, e.g. `DISTRIBUTED BY HASH(id)` or " +
 					"`DISTRIBUTED BY HASH(id) BUCKETS 10`. " +
-					"If omitted StarRocks uses random bucketing.",
-				PlanModifiers: replaceString,
+					"If omitted StarRocks uses random bucketing. Cannot be changed in place.",
 			},
 			"comment": schema.StringAttribute{
 				Optional:            true,
@@ -172,10 +154,7 @@ func (r *tableResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
-				MarkdownDescription: "Table PROPERTIES map, e.g. `{\"replication_num\" = \"1\"}`. Triggers replacement on change.",
-				PlanModifiers: []planmodifier.Map{
-					mapRequiresReplace{},
-				},
+				MarkdownDescription: "Table PROPERTIES map, e.g. `{\"replication_num\" = \"1\"}`. In-place changes are not supported.",
 			},
 		},
 	}
@@ -254,8 +233,7 @@ func (r *tableResource) Read(ctx context.Context, req resource.ReadRequest, resp
 //   - column removed            → ALTER TABLE DROP COLUMN
 //   - column type/attrs changed → ALTER TABLE MODIFY COLUMN
 //
-// It also handles a comment-only change via AlterTableComment.
-// All other attribute changes are covered by RequiresReplace plan modifiers.
+// Table comments and Duplicate Key sort keys can also be updated in place.
 func (r *tableResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var state, plan tableResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -264,8 +242,28 @@ func (r *tableResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		return
 	}
 
+	// Reject unsupported changes before making any DDL calls, including otherwise
+	// valid column adds/drops that are part of the same plan.
+	sortKeyChanged, err := validateTableUpdate(state, plan)
+	if err != nil {
+		resp.Diagnostics.AddError("Unsupported table update", err.Error())
+		return
+	}
+
 	db := plan.Database.ValueString()
 	tbl := plan.Name.ValueString()
+
+	if sortKeyChanged {
+		var keyColumns []string
+		resp.Diagnostics.Append(plan.KeyColumns.ElementsAs(ctx, &keyColumns, false)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if err := r.client.AlterTableSortKey(ctx, db, tbl, keyColumns); err != nil {
+			resp.Diagnostics.AddError("Unable to change Duplicate Key table sort key", err.Error())
+			return
+		}
+	}
 
 	// --- resolve column diff ---
 	oldCols, diags := listToColumnDefs(ctx, state.Columns)
@@ -311,7 +309,7 @@ func (r *tableResource) Update(ctx context.Context, req resource.UpdateRequest, 
 			}
 		} else if columnChanged(oldCol, newCol) {
 			// Existing column with changed definition.
-			if err := r.client.AlterTableModifyColumn(db, tbl, newCol); err != nil {
+			if err := r.client.AlterTableModifyColumn(ctx, db, tbl, newCol); err != nil {
 				resp.Diagnostics.AddError(
 					fmt.Sprintf("Unable to modify column %q", newCol.Name),
 					err.Error(),
@@ -346,6 +344,48 @@ func (r *tableResource) Update(ctx context.Context, req resource.UpdateRequest, 
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// validateTableUpdate distinguishes supported in-place changes from fields that
+// used to schedule replacement. Omitted computed attributes can be unknown in
+// the update plan; they are not user requests to change those attributes.
+func validateTableUpdate(state, plan tableResourceModel) (bool, error) {
+	changed := func(before, after attr.Value) bool {
+		return !after.IsUnknown() && !after.Equal(before)
+	}
+	var unsupported []string
+	for _, field := range []struct {
+		name          string
+		before, after attr.Value
+	}{
+		{"database", state.Database, plan.Database},
+		{"name", state.Name, plan.Name},
+		{"engine", state.Engine, plan.Engine},
+		{"key_type", state.KeyType, plan.KeyType},
+		{"partition_by", state.PartitionBy, plan.PartitionBy},
+		{"distributed_by", state.DistributedBy, plan.DistributedBy},
+		{"properties", state.Properties, plan.Properties},
+	} {
+		if changed(field.before, field.after) {
+			unsupported = append(unsupported, field.name)
+		}
+	}
+	sortKeyChanged := changed(state.KeyColumns, plan.KeyColumns)
+	if sortKeyChanged && !strings.EqualFold(state.KeyType.ValueString(), "DUPLICATE KEY") {
+		unsupported = append(unsupported, "key_columns")
+	}
+	if len(unsupported) > 0 {
+		return false, fmt.Errorf("cannot change %s in place; the provider will not replace the table", strings.Join(unsupported, ", "))
+	}
+	if sortKeyChanged {
+		if plan.KeyColumns.IsNull() || len(plan.KeyColumns.Elements()) == 0 {
+			return false, fmt.Errorf("a Duplicate Key sort-key update requires at least one column")
+		}
+		if !plan.Columns.Equal(state.Columns) {
+			return false, fmt.Errorf("apply Duplicate Key sort-key changes separately from column definition changes")
+		}
+	}
+	return sortKeyChanged, nil
 }
 
 // Delete executes DROP TABLE IF EXISTS.
@@ -621,38 +661,4 @@ func isTableNotFoundError(err error) bool {
 		strings.Contains(msg, "is not found") ||
 		(strings.Contains(msg, "table") && strings.Contains(msg, "doesn't exist")) ||
 		strings.Contains(msg, "does not exist")
-}
-
-// ---------------------------------------------------------------------------
-// Plan modifier helpers — RequiresReplace for List and Map attributes.
-// The framework ships these for String via stringplanmodifier; List and Map
-// need custom implementations.
-// ---------------------------------------------------------------------------
-
-type listRequiresReplace struct{}
-
-func (l listRequiresReplace) Description(_ context.Context) string {
-	return "If the value of this attribute changes, Terraform will destroy and recreate the resource."
-}
-func (l listRequiresReplace) MarkdownDescription(ctx context.Context) string {
-	return l.Description(ctx)
-}
-func (l listRequiresReplace) PlanModifyList(_ context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
-	if !req.StateValue.IsNull() && !req.PlanValue.Equal(req.StateValue) {
-		resp.RequiresReplace = true
-	}
-}
-
-type mapRequiresReplace struct{}
-
-func (m mapRequiresReplace) Description(_ context.Context) string {
-	return "If the value of this attribute changes, Terraform will destroy and recreate the resource."
-}
-func (m mapRequiresReplace) MarkdownDescription(ctx context.Context) string {
-	return m.Description(ctx)
-}
-func (m mapRequiresReplace) PlanModifyMap(_ context.Context, req planmodifier.MapRequest, resp *planmodifier.MapResponse) {
-	if !req.StateValue.IsNull() && !req.PlanValue.Equal(req.StateValue) {
-		resp.RequiresReplace = true
-	}
 }

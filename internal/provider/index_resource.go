@@ -330,3 +330,19 @@ func applyIndexDefToModel(idx *client.IndexDef, m *indexResourceModel) {
 func qualifiedIndexName(m indexResourceModel) string {
 	return m.Database.ValueString() + "." + m.Table.ValueString() + "." + m.Name.ValueString()
 }
+
+type mapRequiresReplace struct{}
+
+func (mapRequiresReplace) Description(_ context.Context) string {
+	return "If the value of this attribute changes, Terraform will destroy and recreate the resource."
+}
+
+func (m mapRequiresReplace) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (mapRequiresReplace) PlanModifyMap(_ context.Context, req planmodifier.MapRequest, resp *planmodifier.MapResponse) {
+	if !req.StateValue.IsNull() && !req.PlanValue.Equal(req.StateValue) {
+		resp.RequiresReplace = true
+	}
+}

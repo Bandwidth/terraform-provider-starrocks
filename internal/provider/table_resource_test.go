@@ -3,9 +3,11 @@ package provider
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
@@ -118,30 +120,143 @@ func TestAcc_Table_removeColumn(t *testing.T) {
 	})
 }
 
-// TestAcc_Table_changeColumnType starts with an INT column and widens it to
-// BIGINT, verifying that Update issues ALTER TABLE MODIFY COLUMN in-place.
+// TestAcc_Table_changeColumnType changes BIGINT to DOUBLE and verifies an
+// in-place update, including the asynchronous schema-change read-back.
 func TestAcc_Table_changeColumnType(t *testing.T) {
 	skipIfNotAcc(t)
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { accPreCheck(t) },
 		ProtoV6ProviderFactories: providerFactories,
 		Steps: []resource.TestStep{
-			// Step 1 — score column is INT.
+			// Step 1 — score column is BIGINT.
 			{
 				Config: accProviderBlock() + accTableThreeColConfig("acc_table_mod_col"),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("starrocks_table.test", "columns.2.type", "BIGINT"),
 				),
 			},
-			// Step 2 — widen score to DOUBLE.
+			// Step 2 — change score to DOUBLE without replacing the table.
 			{
 				Config: accProviderBlock() + accTableModifiedColConfig("acc_table_mod_col"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("starrocks_table.test", plancheck.ResourceActionUpdate),
+				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("starrocks_table.test", "columns.2.type", "DOUBLE"),
 				),
 			},
 		},
 	})
+}
+
+func TestAcc_Table_changeDuplicateSortKey(t *testing.T) {
+	skipIfNotAcc(t)
+	const name = "acc_table_duplicate_sort_key"
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { accPreCheck(t) },
+		ProtoV6ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: accTableKeyConfig(name, "DUPLICATE KEY", `["id"]`),
+				Check:  seedTableKeyTestRow(name),
+			},
+			{
+				Config: accTableKeyConfig(name, "DUPLICATE KEY", `["other_id", "id"]`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("starrocks_table.test", plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("starrocks_table.test", "key_columns.0", "other_id"),
+					resource.TestCheckResourceAttr("starrocks_table.test", "key_columns.1", "id"),
+					checkTableKeyTestRow(name),
+				),
+			},
+		},
+	})
+}
+
+func TestAcc_Table_createWithNonLeadingSortKey(t *testing.T) {
+	skipIfNotAcc(t)
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { accPreCheck(t) },
+		ProtoV6ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{{
+			Config: accTableKeyConfig("acc_table_create_non_leading_sort_key", "DUPLICATE KEY", `["other_id", "id"]`),
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr("starrocks_table.test", "key_columns.0", "other_id"),
+				resource.TestCheckResourceAttr("starrocks_table.test", "key_columns.1", "id"),
+			),
+		}},
+	})
+}
+
+func TestAcc_Table_rejectPrimaryKeyChange(t *testing.T) {
+	skipIfNotAcc(t)
+	const name = "acc_table_reject_primary_key"
+	original := accTableKeyConfig(name, "PRIMARY KEY", `["id"]`)
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { accPreCheck(t) },
+		ProtoV6ProviderFactories: providerFactories,
+		Steps: []resource.TestStep{
+			{Config: original, Check: seedTableKeyTestRow(name)},
+			{
+				Config:      accTableKeyConfig(name, "PRIMARY KEY", `["id", "other_id"]`),
+				ExpectError: regexp.MustCompile(`cannot change key_columns in place`),
+			},
+			{
+				Config: original,
+				Check:  checkTableKeyTestRow(name),
+			},
+		},
+	})
+}
+
+func accTableKeyConfig(name, keyType, keyColumns string) string {
+	return accProviderBlock() + fmt.Sprintf(`
+resource "starrocks_table" "test" {
+  database = %q
+  name = %q
+  key_type = %q
+  key_columns = %s
+  columns = [
+    { name = "id", type = "BIGINT", nullable = false },
+    { name = "other_id", type = "BIGINT", nullable = false },
+    { name = "payload", type = "BIGINT", nullable = false },
+  ]
+  distributed_by = "DISTRIBUTED BY HASH(id) BUCKETS 1"
+  properties = { replication_num = "1" }
+}
+`, accDB, name, keyType, keyColumns)
+}
+
+func seedTableKeyTestRow(name string) resource.TestCheckFunc {
+	return func(_ *terraform.State) error {
+		c, err := accClient()
+		if err != nil {
+			return err
+		}
+		defer c.DB.Close()
+		_, err = c.DB.Exec(fmt.Sprintf("INSERT INTO `%s`.`%s` VALUES (1, 42, 7)", accDB, name))
+		return err
+	}
+}
+
+func checkTableKeyTestRow(name string) resource.TestCheckFunc {
+	return func(_ *terraform.State) error {
+		c, err := accClient()
+		if err != nil {
+			return err
+		}
+		defer c.DB.Close()
+		var count int
+		if err := c.DB.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM `%s`.`%s` WHERE id = 1 AND other_id = 42", accDB, name)).Scan(&count); err != nil {
+			return err
+		}
+		if count != 1 {
+			return fmt.Errorf("expected the original row in %s.%s, got %d matching rows", accDB, name, count)
+		}
+		return nil
+	}
 }
 
 // TestAcc_Table_disappears verifies that when the table is deleted outside

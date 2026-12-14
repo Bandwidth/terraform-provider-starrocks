@@ -3,12 +3,12 @@
 page_title: "starrocks_table Resource - terraform-provider-starrocks"
 subcategory: ""
 description: |-
-  Manages a StarRocks OLAP table. Column additions, removals, and type changes are handled in-place via ALTER TABLE. Changes to database, name, engine, key_type, key_columns, partition_by, distributed_by, or properties require replacing (destroying and recreating) the table.
+  Manages a StarRocks OLAP table. Configuration updates never schedule table replacement. Unsupported changes fail during apply. Column and comment changes use ALTER TABLE; removing or renaming a column drops its data. Explicit Terraform destruction drops the table.
 ---
 
 # starrocks_table (Resource)
 
-Manages a StarRocks OLAP table. Column additions, removals, and type changes are handled in-place via `ALTER TABLE`. Changes to `database`, `name`, `engine`, `key_type`, `key_columns`, `partition_by`, `distributed_by`, or `properties` require replacing (destroying and recreating) the table.
+Manages a StarRocks OLAP table. Configuration updates never schedule table replacement. Unsupported changes fail during apply. Column and comment changes use `ALTER TABLE`; removing or renaming a column drops its data. Explicit Terraform destruction drops the table.
 
 ## Example Usage
 
@@ -214,18 +214,18 @@ resource "starrocks_table" "orders" {
 ### Required
 
 - `columns` (Attributes List) Ordered list of column definitions. Column order is preserved. (see [below for nested schema](#nestedatt--columns))
-- `database` (String) The database in which to create the table.
-- `name` (String) The table name.
+- `database` (String) The database in which to create the table. Cannot be changed in place.
+- `name` (String) The table name. Cannot be changed in place.
 
 ### Optional
 
 - `comment` (String) Table-level comment. Can be updated without recreating the table.
-- `distributed_by` (String) Distribution clause, e.g. `DISTRIBUTED BY HASH(id)` or `DISTRIBUTED BY HASH(id) BUCKETS 10`. If omitted StarRocks uses random bucketing.
-- `engine` (String) Storage engine. Defaults to `OLAP`.
-- `key_columns` (List of String) Ordered list of key column names.
-- `key_type` (String) Key type: `DUPLICATE KEY`, `AGGREGATE KEY`, `UNIQUE KEY`, or `PRIMARY KEY`. Defaults to `DUPLICATE KEY`.
-- `partition_by` (String) Partition clause, e.g. `PARTITION BY date_trunc('day', dt)`. If omitted the table is unpartitioned. Triggers replacement on change.
-- `properties` (Map of String) Table PROPERTIES map, e.g. `{"replication_num" = "1"}`. Triggers replacement on change.
+- `distributed_by` (String) Distribution clause, e.g. `DISTRIBUTED BY HASH(id)` or `DISTRIBUTED BY HASH(id) BUCKETS 10`. If omitted StarRocks uses random bucketing. Cannot be changed in place.
+- `engine` (String) Storage engine. Defaults to `OLAP`. Cannot be changed in place.
+- `key_columns` (List of String) Ordered list of key column names. For Duplicate Key tables, this is the sort key and can be changed in place on StarRocks 3.3 or later. The new sort key must list fewer than all table columns. Apply sort-key changes separately from column definition changes. Other key types cannot change their key columns in place.
+- `key_type` (String) Key type: `DUPLICATE KEY`, `AGGREGATE KEY`, `UNIQUE KEY`, or `PRIMARY KEY`. Defaults to `DUPLICATE KEY`. Cannot be changed in place.
+- `partition_by` (String) Partition clause, e.g. `PARTITION BY date_trunc('day', dt)`. If omitted the table is unpartitioned. Cannot be changed in place.
+- `properties` (Map of String) Table PROPERTIES map, e.g. `{"replication_num" = "1"}`. In-place changes are not supported.
 
 <a id="nestedatt--columns"></a>
 ### Nested Schema for `columns`

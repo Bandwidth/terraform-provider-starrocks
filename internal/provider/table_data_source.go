@@ -75,7 +75,7 @@ func (d *tableDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, 
 			"key_columns": schema.ListAttribute{
 				Computed:            true,
 				ElementType:         types.StringType,
-				MarkdownDescription: "Ordered list of key column names.",
+				MarkdownDescription: "Ordered list of key column names. For Duplicate Key tables, this is the effective sort key.",
 			},
 			"columns": schema.ListNestedAttribute{
 				Computed:            true,

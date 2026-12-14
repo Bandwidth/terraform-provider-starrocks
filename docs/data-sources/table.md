@@ -45,7 +45,7 @@ output "table_key_type" {
 - `comment` (String) Table-level comment.
 - `distributed_by` (String) Distribution clause as reported by StarRocks.
 - `engine` (String) Storage engine (e.g. `OLAP`).
-- `key_columns` (List of String) Ordered list of key column names.
+- `key_columns` (List of String) Ordered list of key column names. For Duplicate Key tables, this is the effective sort key.
 - `key_type` (String) Key type (e.g. `DUPLICATE KEY`, `PRIMARY KEY`).
 - `properties` (Map of String) Table PROPERTIES as reported by StarRocks.
 

@@ -1,10 +1,13 @@
 package client
 
 import (
+	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ColumnDef holds the definition of a single table column as Terraform sees it.
@@ -30,6 +33,8 @@ type TableDef struct {
 	Properties  map[string]string
 }
 
+const tableSchemaChangeTimeout = 5 * time.Minute
+
 // CreateTable executes CREATE TABLE. The caller provides the full column list,
 // key description, distribution clause, optional comment, and optional properties.
 func (c *Client) CreateTable(db string, t *TableDef) error {
@@ -44,12 +49,15 @@ func (c *Client) CreateTable(db string, t *TableDef) error {
 	if t.Engine != "" {
 		q += "\nENGINE = " + t.Engine
 	}
-	if t.KeyType != "" && len(t.KeyColumns) > 0 {
-		backticked := make([]string, len(t.KeyColumns))
-		for i, k := range t.KeyColumns {
-			backticked[i] = "`" + k + "`"
-		}
-		q += fmt.Sprintf("\n%s (%s)", t.KeyType, strings.Join(backticked, ", "))
+	// The legacy DUPLICATE KEY clause requires a leading column prefix. ORDER BY
+	// allows other sort orders; use it to recreate a table with an altered sort key.
+	keyType := t.KeyType
+	if keyType == "" {
+		keyType = "DUPLICATE KEY"
+	}
+	useOrderBy := strings.EqualFold(keyType, "DUPLICATE KEY") && !hasKeyColumnPrefix(t)
+	if len(t.KeyColumns) > 0 && !useOrderBy {
+		q += fmt.Sprintf("\n%s (%s)", keyType, quoteTableColumns(t.KeyColumns))
 	}
 	if t.Comment != "" {
 		q += fmt.Sprintf("\nCOMMENT %q", t.Comment)
@@ -59,6 +67,9 @@ func (c *Client) CreateTable(db string, t *TableDef) error {
 	}
 	if t.DistBy != "" {
 		q += "\n" + t.DistBy
+	}
+	if useOrderBy {
+		q += "\nORDER BY (" + quoteTableColumns(t.KeyColumns) + ")"
 	}
 	if len(t.Properties) > 0 {
 		var pairs []string
@@ -73,10 +84,38 @@ func (c *Client) CreateTable(db string, t *TableDef) error {
 	return err
 }
 
+func hasKeyColumnPrefix(t *TableDef) bool {
+	if len(t.KeyColumns) > len(t.Columns) {
+		return false
+	}
+	for i, key := range t.KeyColumns {
+		if !strings.EqualFold(key, t.Columns[i].Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func quoteTableIdentifier(name string) string {
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+}
+
+func quoteTableColumns(columns []string) string {
+	quoted := make([]string, len(columns))
+	for i, column := range columns {
+		quoted[i] = quoteTableIdentifier(column)
+	}
+	return strings.Join(quoted, ", ")
+}
+
 // GetTable returns the current column definitions of a table by parsing
 // SHOW CREATE TABLE. Returns nil when the table does not exist.
 func (c *Client) GetTable(db, name string) (*TableDef, error) {
-	rows, err := c.DB.Query(fmt.Sprintf("SHOW CREATE TABLE `%s`.`%s`", db, name))
+	return c.getTable(context.Background(), db, name)
+}
+
+func (c *Client) getTable(ctx context.Context, db, name string) (*TableDef, error) {
+	rows, err := c.DB.QueryContext(ctx, "SHOW CREATE TABLE "+quoteTableIdentifier(db)+"."+quoteTableIdentifier(name))
 	if err != nil {
 		return nil, err
 	}
@@ -88,11 +127,70 @@ func (c *Client) GetTable(db, name string) (*TableDef, error) {
 			return nil, err
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	if createSQL == "" {
 		return nil, nil
 	}
 
 	return parseCreateTable(db, createSQL)
+}
+
+// AlterTableSortKey changes the sort key without recreating the table. The
+// schema change can be asynchronous; only return success after SHOW CREATE
+// TABLE reports the requested key, not merely after StarRocks accepts the SQL.
+func (c *Client) AlterTableSortKey(ctx context.Context, db, table string, columns []string) error {
+	if len(columns) == 0 {
+		return fmt.Errorf("a sort key requires at least one column")
+	}
+	ctx, cancel := context.WithTimeout(ctx, tableSchemaChangeTimeout)
+	defer cancel()
+	qualified := quoteTableIdentifier(db) + "." + quoteTableIdentifier(table)
+	current, err := c.getTable(ctx, db, table)
+	if err != nil {
+		return fmt.Errorf("read current sort key for %s: %w", qualified, err)
+	}
+	if current == nil || current.KeyType != "DUPLICATE KEY" {
+		return fmt.Errorf("%s is not an existing Duplicate Key table", qualified)
+	}
+	if slices.Equal(current.KeyColumns, columns) {
+		return nil
+	}
+	// StarRocks interprets ORDER BY listing every column as a physical column
+	// reorder, not a sort-key change. Never send that different operation.
+	if len(columns) >= len(current.Columns) {
+		return fmt.Errorf("the sort key for %s must list fewer than all table columns", qualified)
+	}
+	if _, err := c.DB.ExecContext(ctx, "ALTER TABLE "+qualified+" ORDER BY ("+quoteTableColumns(columns)+")"); err != nil {
+		return err
+	}
+	return c.waitForTableSchema(ctx, db, table, fmt.Sprintf("sort key %v", columns), func(got *TableDef) bool {
+		return slices.Equal(got.KeyColumns, columns)
+	})
+}
+
+func (c *Client) waitForTableSchema(ctx context.Context, db, table, change string, matches func(*TableDef) bool) error {
+	qualified := quoteTableIdentifier(db) + "." + quoteTableIdentifier(table)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		got, err := c.getTable(ctx, db, table)
+		if err != nil {
+			return fmt.Errorf("read %s while waiting for %s: %w", qualified, change, err)
+		}
+		if got == nil {
+			return fmt.Errorf("table %s disappeared while waiting for %s", qualified, change)
+		}
+		if matches(got) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s did not report %s; check the StarRocks schema change job: %w", qualified, change, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 // AlterTableAddColumn issues ALTER TABLE ... ADD COLUMN for a single column.
@@ -114,13 +212,20 @@ func (c *Client) AlterTableDropColumn(db, table, column string) error {
 }
 
 // AlterTableModifyColumn issues ALTER TABLE ... MODIFY COLUMN to change
-// a column's type, nullability, default, or comment.
-func (c *Client) AlterTableModifyColumn(db, table string, col ColumnDef) error {
-	_, err := c.DB.Exec(fmt.Sprintf(
+// a column's type, nullability, default, or comment, then waits for its read-back.
+func (c *Client) AlterTableModifyColumn(ctx context.Context, db, table string, col ColumnDef) error {
+	ctx, cancel := context.WithTimeout(ctx, tableSchemaChangeTimeout)
+	defer cancel()
+	if _, err := c.DB.ExecContext(ctx, fmt.Sprintf(
 		"ALTER TABLE `%s`.`%s` MODIFY COLUMN %s",
 		db, table, buildColumnDDL(col),
-	))
-	return err
+	)); err != nil {
+		return err
+	}
+	col.Type = normaliseColumnType(col.Type)
+	return c.waitForTableSchema(ctx, db, table, fmt.Sprintf("updated column %q", col.Name), func(got *TableDef) bool {
+		return slices.Contains(got.Columns, col)
+	})
 }
 
 // AlterTableComment issues ALTER TABLE ... COMMENT to update the table-level
@@ -196,12 +301,17 @@ func parseCreateTable(db, ddl string) (*TableDef, error) {
 	}
 
 	// Key type and key columns
-	if m := regexp.MustCompile(`(?i)(DUPLICATE KEY|AGGREGATE KEY|UNIQUE KEY|PRIMARY KEY)\s*\(([^)]+)\)`).FindStringSubmatch(ddl); len(m) > 2 {
+	if m := regexp.MustCompile(`(?im)^[ \t]*(DUPLICATE KEY|AGGREGATE KEY|UNIQUE KEY|PRIMARY KEY)[ \t]*\(([^)]*)\)`).FindStringSubmatch(ddl); len(m) > 2 {
 		t.KeyType = strings.ToUpper(strings.TrimSpace(m[1]))
-		for _, k := range strings.Split(m[2], ",") {
-			k = strings.TrimSpace(k)
-			k = strings.Trim(k, "`")
-			t.KeyColumns = append(t.KeyColumns, k)
+		t.KeyColumns = parseTableKeyColumns(m[2])
+	}
+	// For Duplicate Key tables, ORDER BY is the effective sort key and takes
+	// precedence over the legacy DUPLICATE KEY clause. For other table types,
+	// continue reporting their actual key columns, not the separate sort key.
+	if t.KeyType == "" || t.KeyType == "DUPLICATE KEY" {
+		if m := regexp.MustCompile(`(?im)^[ \t]*ORDER[ \t]+BY[ \t]*\(([^)]*)\)`).FindStringSubmatch(ddl); len(m) > 1 {
+			t.KeyType = "DUPLICATE KEY"
+			t.KeyColumns = parseTableKeyColumns(m[1])
 		}
 	}
 
@@ -225,6 +335,19 @@ func parseCreateTable(db, ddl string) (*TableDef, error) {
 	}
 
 	return t, nil
+}
+
+func parseTableKeyColumns(list string) []string {
+	var columns []string
+	for _, token := range regexp.MustCompile("`(?:``|[^`])*`|[^`,]+").FindAllString(list, -1) {
+		if token = strings.TrimSpace(token); token != "" {
+			if strings.HasPrefix(token, "`") && strings.HasSuffix(token, "`") {
+				token = strings.ReplaceAll(token[1:len(token)-1], "``", "`")
+			}
+			columns = append(columns, token)
+		}
+	}
+	return columns
 }
 
 // extractColumnBlock returns the text inside the outermost parentheses of the

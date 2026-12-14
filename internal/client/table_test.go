@@ -1,11 +1,95 @@
 package client
 
 import (
+	"context"
+	"errors"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	sqlmock "github.com/DATA-DOG/go-sqlmock"
 )
+
+func TestParseTableSortKey(t *testing.T) {
+	for _, tc := range []struct {
+		keyType string
+		want    []string
+	}{
+		{"DUPLICATE KEY", []string{"other_id", "id"}},
+		{"PRIMARY KEY", []string{"id"}},
+	} {
+		t.Run(tc.keyType, func(t *testing.T) {
+			ddl := "CREATE TABLE `events` (\n  `id` bigint NOT NULL,\n  `other_id` bigint NOT NULL\n)\n" +
+				tc.keyType + "(`id`)\nORDER BY (`other_id`, `id`)\n"
+			got, err := parseCreateTable("mydb", ddl)
+			if err != nil || got.KeyType != tc.keyType || !slices.Equal(got.KeyColumns, tc.want) {
+				t.Fatalf("parseCreateTable got %+v, %v; want %s %v", got, err, tc.keyType, tc.want)
+			}
+		})
+	}
+}
+
+func TestAlterTableSortKey(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c := &Client{DB: db}
+	show := regexp.QuoteMeta("SHOW CREATE TABLE `mydb`.`events`")
+	mock.ExpectQuery(show).WillReturnRows(sortKeyTestTableRows(""))
+	mock.ExpectExec(regexp.QuoteMeta("ALTER TABLE `mydb`.`events` ORDER BY (`other_id`, `id`)")).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(show).WillReturnRows(sortKeyTestTableRows("ORDER BY (`other_id`, `id`)"))
+	if err := c.AlterTableSortKey(context.Background(), "mydb", "events", []string{"other_id", "id"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAlterTableSortKeyServerError(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c := &Client{DB: db}
+	serverErr := errors.New("sort-key changes are not supported")
+	mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE TABLE `mydb`.`events`")).WillReturnRows(sortKeyTestTableRows(""))
+	mock.ExpectExec(regexp.QuoteMeta("ALTER TABLE `mydb`.`events` ORDER BY (`other_id`)")).WillReturnError(serverErr)
+	if err := c.AlterTableSortKey(context.Background(), "mydb", "events", []string{"other_id"}); !errors.Is(err, serverErr) {
+		t.Fatalf("expected the server error, got %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAlterTableSortKeyRejectsPhysicalColumnReorder(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c := &Client{DB: db}
+	mock.ExpectQuery(regexp.QuoteMeta("SHOW CREATE TABLE `mydb`.`events`")).WillReturnRows(sortKeyTestTableRows(""))
+	err = c.AlterTableSortKey(context.Background(), "mydb", "events", []string{"other_id", "id", "payload"})
+	if err == nil || !strings.Contains(err.Error(), "must list fewer than all table columns") {
+		t.Fatalf("expected rejection before any DDL, got %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func sortKeyTestTableRows(orderBy string) *sqlmock.Rows {
+	return sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("events",
+		"CREATE TABLE `events` (\n  `id` bigint NOT NULL,\n  `other_id` bigint NOT NULL,\n  `payload` bigint NOT NULL\n)\n"+
+			"DUPLICATE KEY(`id`)\n"+orderBy)
+}
 
 // ---------------------------------------------------------------------------
 // normaliseColumnType
@@ -326,9 +410,12 @@ func TestAlterTableModifyColumn(t *testing.T) {
 
 	mock.ExpectExec("ALTER TABLE `mydb`.`events` MODIFY COLUMN `score` BIGINT NOT NULL").
 		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SHOW CREATE TABLE `mydb`.`events`").WillReturnRows(
+		sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("events", "CREATE TABLE `events` (\n  `score` bigint(20) NOT NULL\n)"),
+	)
 
 	col := ColumnDef{Name: "score", Type: "BIGINT", Nullable: false}
-	if err := c.AlterTableModifyColumn("mydb", "events", col); err != nil {
+	if err := c.AlterTableModifyColumn(context.Background(), "mydb", "events", col); err != nil {
 		t.Fatalf("AlterTableModifyColumn: %v", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
