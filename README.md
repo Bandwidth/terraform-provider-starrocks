@@ -6,8 +6,8 @@
 [![OpenTofu Registry](https://img.shields.io/badge/OpenTofu_Registry-gr8--toolkit%2Fstarrocks-orange?logo=opentofu)](https://search.opentofu.org/provider/gr8-toolkit/starrocks/latest)
 
 A Terraform provider for [StarRocks](https://www.starrocks.io/) — a high-performance, real-time OLAP database. Manage
-databases, tables, indexes, catalogs, resource groups, and cluster-wide configuration entirely from Terraform or
-OpenTofu.
+databases, tables, materialized views, indexes, catalogs, resource groups, and cluster-wide configuration
+entirely from Terraform or OpenTofu.
 
 ## Requirements
 
@@ -52,6 +52,7 @@ The provider connects to StarRocks over the MySQL wire protocol using the
 |---|---|
 | [`starrocks_database`](docs/resources/database.md) | Create and manage databases |
 | [`starrocks_table`](docs/resources/table.md) | OLAP tables with column add / remove / type-change support |
+| [`starrocks_materialized_view`](docs/resources/materialized_view.md) | Asynchronous materialized views (StarRocks 4.1.1 target) |
 | [`starrocks_index`](docs/resources/index.md) | Secondary indexes (BITMAP, NGRAMBF, GIN, VECTOR) |
 | [`starrocks_catalog`](docs/resources/catalog.md) | Internal and external catalogs (Hive, Iceberg, JDBC, …) |
 | [`starrocks_resource_group`](docs/resources/resource_group.md) | Resource groups and classifiers |
@@ -110,6 +111,7 @@ Every resource supports `terraform import`. Use the ID format shown in the table
 |---|---|---|
 | `starrocks_database` | `<database>` | `mydb` |
 | `starrocks_table` | `<database>.<table>` | `mydb.events` |
+| `starrocks_materialized_view` | `<database>.<name>` | `analytics.events_by_type` |
 | `starrocks_index` | `<database>.<table>.<index>` | `mydb.events.idx_payload` |
 | `starrocks_catalog` | `<catalog>` | `hive_catalog` |
 | `starrocks_resource_group` | `<name>` | `analytics_rg` |
