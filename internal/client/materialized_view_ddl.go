@@ -125,8 +125,8 @@ func (d *MaterializedViewDDL) readProperties(tokens []starRocksSQLToken) error {
 		if len(tokens) < 4 || tokens[1].text != "=" {
 			break
 		}
-		k, ok1 := mvUnquote(tokens[0].text)
-		v, ok2 := mvUnquote(tokens[2].text)
+		k, ok1 := unquoteStarRocksString(tokens[0].text)
+		v, ok2 := unquoteStarRocksString(tokens[2].text)
 		if !ok1 || !ok2 {
 			break
 		}
@@ -140,37 +140,6 @@ func (d *MaterializedViewDDL) readProperties(tokens []starRocksSQLToken) error {
 		}
 	}
 	return errors.New("definition contains an unsupported PROPERTIES clause; expected quoted key/value pairs")
-}
-
-func mvUnquote(s string) (string, bool) {
-	if len(s) < 2 || (s[0] != '"' && s[0] != '\'') || s[0] != s[len(s)-1] {
-		return "", false
-	}
-	q := s[0]
-	var b strings.Builder
-	for i := 1; i < len(s)-1; i++ {
-		ch := s[i]
-		if ch == q && s[i+1] == q {
-			i++
-		} else if ch == '\\' && i+1 < len(s)-1 {
-			i++
-			ch = s[i]
-			switch ch {
-			case 'n':
-				ch = '\n'
-			case 'r':
-				ch = '\r'
-			case 't':
-				ch = '\t'
-			case '0':
-				ch = 0
-			case 'Z':
-				ch = 26
-			}
-		}
-		b.WriteByte(ch)
-	}
-	return b.String(), true
 }
 
 var mvSchedulePattern = regexp.MustCompile(`(?i)^(SCHEDULE|ASYNC)\s*(?:START\s*\(\s*['"](\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})['"]\s*\)\s*)?EVERY\s*\(\s*INTERVAL\s+([1-9][0-9]*)\s+(SECOND|MINUTE|HOUR|DAY)\s*\)$`)

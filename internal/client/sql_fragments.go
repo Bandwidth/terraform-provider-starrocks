@@ -91,3 +91,34 @@ func sqlWordChar(ch byte) bool {
 var starRocksSQLQuoter = strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "\n", "\\n", "\r", "\\r", "\t", "\\t", "\x00", "\\0", "\x1a", "\\Z")
 
 func quoteStarRocksString(s string) string { return "\"" + starRocksSQLQuoter.Replace(s) + "\"" }
+
+func unquoteStarRocksString(s string) (string, bool) {
+	if len(s) < 2 || (s[0] != '"' && s[0] != '\'') || s[0] != s[len(s)-1] {
+		return "", false
+	}
+	q := s[0]
+	var b strings.Builder
+	for i := 1; i < len(s)-1; i++ {
+		ch := s[i]
+		if ch == q && s[i+1] == q {
+			i++
+		} else if ch == '\\' && i+1 < len(s)-1 {
+			i++
+			ch = s[i]
+			switch ch {
+			case 'n':
+				ch = '\n'
+			case 'r':
+				ch = '\r'
+			case 't':
+				ch = '\t'
+			case '0':
+				ch = 0
+			case 'Z':
+				ch = 26
+			}
+		}
+		b.WriteByte(ch)
+	}
+	return b.String(), true
+}

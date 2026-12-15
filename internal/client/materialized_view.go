@@ -2,13 +2,9 @@ package client
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
-
-	"github.com/go-sql-driver/mysql"
 )
 
 const createMaterializedViewPrefix = "CREATE MATERIALIZED VIEW "
@@ -37,32 +33,8 @@ func (c *Client) CreateMaterializedView(ctx context.Context, database, name, def
 // name. Unlike SHOW CREATE MATERIALIZED VIEW this does not also match rollup
 // indexes (StarRocks synchronous materialized views).
 func (c *Client) GetMaterializedView(ctx context.Context, database, name string) (*MaterializedViewDef, error) {
-	rows, err := c.DB.QueryContext(ctx, "SHOW CREATE TABLE "+qualifiedMaterializedView(database, name))
-	if isMaterializedViewNotFound(err, name) {
-		return nil, nil
-	}
+	actualName, ddl, err := c.showCreateTable(ctx, database, name)
 	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	if !rows.Next() {
-		return nil, rows.Err()
-	}
-	columns, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-	if len(columns) < 2 {
-		return nil, fmt.Errorf("SHOW CREATE TABLE returned %d columns, expected at least two", len(columns))
-	}
-	var actualName, ddl string
-	args := []any{&actualName, &ddl}
-	// A regular logical view may have additional charset/collation columns.
-	for len(args) < len(columns) {
-		args = append(args, new(sql.RawBytes))
-	}
-	if err := rows.Scan(args...); err != nil {
 		return nil, err
 	}
 
@@ -89,27 +61,10 @@ func (c *Client) DropMaterializedView(ctx context.Context, database, name string
 		return err
 	}
 	_, err = c.DB.ExecContext(ctx, "DROP MATERIALIZED VIEW IF EXISTS "+qualifiedMaterializedView(database, name))
-	if isMaterializedViewNotFound(err, name) {
+	if isTableNotFound(err, name) {
 		return nil
 	}
 	return err
-}
-
-func isMaterializedViewNotFound(err error, name string) bool {
-	var mysqlErr *mysql.MySQLError
-	if !errors.As(err, &mysqlErr) {
-		return false
-	}
-	switch mysqlErr.Number {
-	case 1049, 1051, 1146, 5501: // unknown database or table
-		return true
-	case 1064:
-		// StarRocks 4.1.1 uses this generic code for a missing object in
-		// SHOW CREATE TABLE. Don't swallow other analyzer/syntax errors.
-		return mysqlErr.Message == "Getting analyzing error. Detail message: Table "+name+" is not found."
-	default:
-		return false
-	}
 }
 
 // AlterMaterializedView changes the refresh scheme and mutable properties
