@@ -76,6 +76,12 @@ STARROCKS_PASSWORD="" \
   go test -v -run TestAcc_Table_addColumn -timeout 20m ./internal/provider/
 ```
 
+Routine Load acceptance tests are opt-in in addition to `TF_ACC=1`. Set
+`STARROCKS_KAFKA_BROKERS` and `STARROCKS_KAFKA_TOPIC` for Kafka; set
+`STARROCKS_PULSAR_SERVICE_URL` and `STARROCKS_PULSAR_TOPIC` for Pulsar.
+Use disposable topics with at least one partition and addresses reachable from
+StarRocks. Run with `-run '^TestAcc_RoutineLoad_'`.
+
 ## Code style
 
 - Follow standard Go formatting (`gofmt`). The prek `gofmt` hook enforces this

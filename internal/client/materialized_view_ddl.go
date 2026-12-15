@@ -24,91 +24,9 @@ type MaterializedViewDDL struct {
 	distributed          bool
 }
 
-type mvToken struct {
-	text       string
-	start, end int
-	depth      int
-}
-
-func scanMaterializedViewSQL(s string) ([]mvToken, error) {
-	var tokens []mvToken
-	depth := 0
-	for i := 0; i < len(s); {
-		start := i
-		ch := s[i]
-		switch {
-		case strings.ContainsRune(" \t\r\n", rune(ch)):
-			i++
-			continue
-		case strings.HasPrefix(s[i:], "/*"):
-			end := strings.Index(s[i+2:], "*/")
-			if end < 0 {
-				return nil, errors.New("unterminated SQL comment")
-			}
-			i += end + 4
-			continue
-		case strings.HasPrefix(s[i:], "--"):
-			i = len(s)
-			if end := strings.IndexAny(s[start:], "\r\n"); end >= 0 {
-				i = start + end + 1
-			}
-			continue
-		case ch == '\'' || ch == '"' || ch == '`':
-			i++
-			for {
-				if i >= len(s) {
-					return nil, fmt.Errorf("unterminated SQL quote at byte %d", start)
-				}
-				if s[i] == '\\' && ch != '`' && i+1 < len(s) {
-					i += 2
-					continue
-				}
-				i++
-				if s[i-1] == ch {
-					if i < len(s) && s[i] == ch {
-						i++
-						continue
-					}
-					break
-				}
-			}
-		case ch == ';':
-			if i != len(s)-1 || depth != 0 {
-				return nil, errors.New("definition must contain a single materialized view statement")
-			}
-			return tokens, nil
-		case materializedViewWordChar(ch):
-			for i < len(s) && materializedViewWordChar(s[i]) {
-				i++
-			}
-		default:
-			i++
-		}
-		if ch == ')' {
-			depth--
-			if depth < 0 {
-				return nil, errors.New("unmatched SQL parenthesis")
-			}
-		}
-		tokens = append(tokens, mvToken{s[start:i], start, i, depth})
-		if ch == '(' {
-			depth++
-		}
-	}
-	if depth != 0 {
-		return nil, errors.New("unmatched SQL parenthesis")
-	}
-	return tokens, nil
-}
-
-func materializedViewWordChar(ch byte) bool {
-	return ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' ||
-		ch == '_' || ch == '$' || ch >= 0x80
-}
-
 func ParseMaterializedViewDDL(definition string) (*MaterializedViewDDL, error) {
 	s := strings.TrimSpace(definition)
-	tokens, err := scanMaterializedViewSQL(s)
+	tokens, err := scanStarRocksSQL(s)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +81,7 @@ func ParseMaterializedViewDDL(definition string) (*MaterializedViewDDL, error) {
 
 // Refresh and property clauses can appear in any order among the header
 // clauses, so record exactly the tokens consumed by the refresh scheme.
-func (d *MaterializedViewDDL) readRefresh(tokens []mvToken, i int) {
+func (d *MaterializedViewDDL) readRefresh(tokens []starRocksSQLToken, i int) {
 	scheme := i + 1
 	moment := ""
 	if word := strings.ToUpper(tokens[scheme].text); word == "IMMEDIATE" || word == "DEFERRED" {
@@ -198,7 +116,7 @@ func (d *MaterializedViewDDL) readRefresh(tokens []mvToken, i int) {
 	d.Schedule = d.sql[tokens[scheme].start:d.refreshEnd]
 }
 
-func (d *MaterializedViewDDL) readProperties(tokens []mvToken) error {
+func (d *MaterializedViewDDL) readProperties(tokens []starRocksSQLToken) error {
 	for len(tokens) > 0 {
 		if tokens[0].text == ")" {
 			d.propsEnd = tokens[0].end
@@ -255,10 +173,6 @@ func mvUnquote(s string) (string, bool) {
 	return b.String(), true
 }
 
-var mvSQLQuoter = strings.NewReplacer("\\", "\\\\", "\"", "\\\"", "\n", "\\n", "\r", "\\r", "\t", "\\t", "\x00", "\\0", "\x1a", "\\Z")
-
-func mvQuote(s string) string { return "\"" + mvSQLQuoter.Replace(s) + "\"" }
-
 var mvSchedulePattern = regexp.MustCompile(`(?i)^(SCHEDULE|ASYNC)\s*(?:START\s*\(\s*['"](\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})['"]\s*\)\s*)?EVERY\s*\(\s*INTERVAL\s+([1-9][0-9]*)\s+(SECOND|MINUTE|HOUR|DAY)\s*\)$`)
 
 // NormalizeMaterializedViewSchedule accepts the same schedule syntax and
@@ -279,7 +193,7 @@ func NormalizeMaterializedViewSchedule(s string) (string, error) {
 		if _, err := time.Parse("2006-01-02 15:04:05", m[2]); err != nil {
 			return "", fmt.Errorf("invalid schedule START datetime: %w", err)
 		}
-		out += " START(" + mvQuote(m[2]) + ")"
+		out += " START(" + quoteStarRocksString(m[2]) + ")"
 	}
 	return out + " EVERY (INTERVAL " + m[3] + " " + strings.ToUpper(m[4]) + ")", nil
 }
@@ -315,7 +229,7 @@ func BuildMaterializedViewDefinition(definition, schedule string, properties map
 	}
 	propSQL := maps.Clone(d.propertySQL)
 	for k, v := range properties {
-		propSQL[k] = mvQuote(k) + " = " + mvQuote(v)
+		propSQL[k] = quoteStarRocksString(k) + " = " + quoteStarRocksString(v)
 	}
 	return d.render(refresh, propSQL), nil
 }

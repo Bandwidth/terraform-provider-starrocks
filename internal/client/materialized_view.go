@@ -128,7 +128,7 @@ func (c *Client) AlterMaterializedView(ctx context.Context, database, name, sche
 	if len(properties) != 0 {
 		pairs := make([]string, 0, len(properties))
 		for k, v := range properties {
-			pairs = append(pairs, mvQuote(k)+" = "+mvQuote(v))
+			pairs = append(pairs, quoteStarRocksString(k)+" = "+quoteStarRocksString(v))
 		}
 		sort.Strings(pairs)
 		if _, err := c.DB.ExecContext(ctx, prefix+" SET ("+strings.Join(pairs, ", ")+")"); err != nil {

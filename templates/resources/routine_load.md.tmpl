@@ -1,0 +1,50 @@
+---
+page_title: "starrocks_routine_load Resource - terraform-provider-starrocks"
+subcategory: ""
+description: |-
+  Manages a Kafka or Pulsar Routine Load job in StarRocks 4.1.1.
+---
+
+# starrocks_routine_load (Resource)
+
+Manages a Kafka or Pulsar Routine Load job in StarRocks 4.1.1. When applying an in-place change, the provider
+pauses an active job, alters only changed settings, and resumes it unless it was already paused or
+`paused = true` is configured. If an ALTER fails, the provider leaves the job paused. Fix the configuration
+before setting `paused = false` or resuming the job manually.
+
+## Property support in StarRocks 4.1.1
+
+The maps take **string** values and use StarRocks property names verbatim.
+
+| Scope | Updated in place | Set on creation; changing requires replacement |
+|---|---|---|
+| Job `properties` | `desired_concurrent_number`, `max_error_number`, `max_filter_ratio`, `max_batch_interval`, `max_batch_rows`, `task_consume_second`, `task_timeout_second`, `strict_mode`, `timezone`, `jsonpaths`, `json_root`, `strip_outer_array`, `pause_on_fatal_parse_error` | `format`, `partial_update`, `merge_condition`, `trim_space`, `enclose`, `escape`, `log_rejected_record_num`, `warehouse` |
+| Kafka `source_properties` | `kafka_broker_list`, `kafka_offsets` for existing partitions, `confluent.schema.registry.url` (Avro), client options under the `property.*` prefix | `kafka_topic`, `kafka_partitions` |
+| Pulsar `source_properties` | `pulsar_initial_positions` for existing partitions, client options under the `property.*` prefix | `pulsar_service_url`, `pulsar_topic`, `pulsar_subscription`, `pulsar_partitions` |
+| Load clauses | Column and row delimiters, column mappings, destination partitions (including temporary partitions), and filter predicate | — |
+
+- `max_batch_size` is deprecated and ignored by StarRocks 4.1.1 and is not exposed as an effective setting.
+- Changing configured offsets or initial positions is a **seek**, not continuous enforcement of consumer progress.
+  Moving backward can replay records; moving forward can skip them. Supply a corresponding source partition list.
+  Removing a pinned source partition list changes the assignment mode and replaces the job.
+- Omitting other optional settings stops managing them; it does not reset the live values. Set the server's
+  documented default explicitly to reset an alterable value.
+- Source properties are marked sensitive, but configured values are still stored in state. Protect state and prefer
+  StarRocks file references for credentials where supported.
+- Replacing or destroying a job stops it; it does not delete previously loaded rows. Carefully select starting
+  positions for replacements to avoid replaying or skipping records.
+
+## Example Usage
+
+{{ tffile "examples/resources/starrocks_routine_load/resource.tf" }}
+
+{{ .SchemaMarkdown | trimspace }}
+
+## Import
+
+{{ codefile "shell" "examples/resources/starrocks_routine_load/import.sh" }}
+
+Import recovers source identity and observable job settings. Supply any masked or unreported source options
+and credentials in configuration. Initial source offsets/positions and source partition assignment are not
+inferred from live progress. StarRocks 4.1.1 does not expose Pulsar column mappings and temporary partition
+selection reliably; supply them in configuration if needed.

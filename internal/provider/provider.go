@@ -98,6 +98,7 @@ func (p *starrocksProvider) Resources(_ context.Context) []func() resource.Resou
 		NewCatalogResource,
 		NewTableResource,
 		NewMaterializedViewResource,
+		NewRoutineLoadResource,
 		NewIndexResource,
 		NewDatabaseResource,
 		NewGlobalVariableResource,
